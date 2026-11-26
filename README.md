@@ -70,6 +70,7 @@ the frame now is the one thread that submits the title's work to the card
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
 | `VICTORY_AMBIENT_SETTLE` | How fast light settles after walking indoors (on by default, `250,3`; `0` turns it off) |
 | `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
+| `scripts\play.ps1 -WindowsBarMB auto` | Opt in to CPU-mapped VRAM for title-memory windows through Resizable BAR / Smart Access Memory. Auto requests 0 MiB through a 12 GiB VRAM budget, 4 GiB above 12 GiB, and 6 GiB above 20 GiB; the existing 80% VRAM guard may allow less or none. Default: off. Use `-WindowsBarMB 0` to disable or a number for a fixed MiB cap. |
 
 What is known to be wrong:
 
@@ -91,7 +92,18 @@ tools, and your own dump of the title.
 git clone https://github.com/space-de/Victory-Royale.git
 cd Victory-Royale
 Copy-Item victory.example.toml victory.toml # edit local paths; keep this file private
-.\scripts\play.ps1 -Exe "C:\path\to\game_scarlett_master.exe" -Build release -Console series-s
+cargo build --profile diag -p victory --features diagnostics
+.\scripts\play.ps1 -Exe "C:\path\to\game_scarlett_master.exe" -Console series-s
+```
+
+For the command above, build the matching release executable with
+`cargo build --release -p victory --features diagnostics`. Or omit `-Build release`
+to use the diagnostic build from the command above. Run PowerShell as a normal
+user, not as administrator. If Windows blocks the script, allow scripts only in
+the current PowerShell window, then retry:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
 
 Each run saves a local log to `%LOCALAPPDATA%\victory\logs` (by default).
@@ -104,6 +116,10 @@ when asking for help so a screenshot is not needed for these measurements.
 
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+The launcher defaults `VICTORY_TEXTURE_NO_WAIT=1` for faster streaming. To compare
+visual artifacts for one run, pass `-More @{VICTORY_TEXTURE_NO_WAIT='0'}`; this
+can make texture uploads wait longer, so compare both the image and frame-time
+log before changing your usual setting.
 
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
@@ -123,19 +139,34 @@ and PC FidelityFX bridge were ported from [DexNom/VIctory](https://github.com/De
 Frame Generation is not implemented in this fork yet; the current host bridge
 supports the upscaler effect only.
 
+`scripts\play.ps1 -WindowsBarMB auto` opts into placing some title-memory
+windows in CPU-mapped VRAM when the runtime and driver support it. Resizable
+BAR / Smart Access Memory must be enabled. This may lower system-memory use on
+16 GB-class RDNA 4 cards, but it competes with textures for VRAM and can map
+less than the selected cap when the existing 80% budget guard is reached. The
+default remains off. Run logs record the selected cap and current mapped-window
+MiB so A/B runs can show whether this system actually used the path. Reported
+RX 9070 XT results from other forks are reference data, not measurements of
+this repository or of every RDNA 4 card.
+
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter
 name, PCI vendor and device IDs, and dedicated VRAM. Set
 `VICTORY_D3D12_ADAPTER` to a zero-based DXGI index or part of the adapter's
-name to select it explicitly. With the launcher, pass
-`-More @{VICTORY_D3D12_ADAPTER='NVIDIA'}`.
+name to select it explicitly. With the launcher on the RDNA 4 test system,
+pass `-More @{VICTORY_D3D12_ADAPTER='AMD Radeon RX 9060 XT'}`.
 
-Before the first run, ahead of time (both can be stopped and go on later):
+Pipeline warming uses data from previous runs. To record and pre-warm pipelines
+on a later launch, use the opt-in `-Prewarm` switch:
 
 ```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
+.\scripts\play.ps1 -Exe "C:\path\to\game_scarlett_master.exe" -Console series-s -Prewarm
 ```
+
+The first `-Prewarm` launch records pipelines while the game runs; later launches
+warm the ones previously used before starting the game. Warming can take time and
+does not improve texture streaming. Shader archive translation is a separate,
+optional operation; see the `shaders` command in `docs/README-fxceless.md`.
 
 Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
@@ -173,6 +204,10 @@ commits taken from elsewhere name the commit and its author.
   the shader recompiler.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
   this one started from, and the people whose pull requests it carries.
+- The RDNA 4 `getDimensions` compiler-crash fixes are adapted from
+  [Belobug's no-reuse change](https://github.com/Belobug/VIctory-Belobug-AMD/commit/f9623872932a8c2b7a8718976185ad201de2e577)
+  and [Disco's dedicated size-handle change](https://github.com/DiscoCatBG/Disco/commit/fd923a746f363fb5e4cdd8da8b1d2c383cb19e67).
+  Their reports are from RX 9070 XT systems and are not validation results for every RDNA 4 card.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
   cube gradients, sparse textures.
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:

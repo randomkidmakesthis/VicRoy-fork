@@ -498,6 +498,15 @@ impl Shader {
         self.heap_handle_at(block, index, sampler, nonuniform, props, false)
     }
 
+    /// A buffer-size query handle. AMD's compiler can crash when `getDimensions`
+    /// uses the uniform handle shared with buffer loads; mark this dedicated
+    /// handle non-uniform while keeping it out of the non-uniform index count.
+    pub fn size_handle(&mut self, block: usize, index: V, props: (u32, u32), bounded: bool) -> V {
+        let handle = self.heap_handle_at(block, index, false, true, props, bounded);
+        self.nonuniform_handles -= 1;
+        handle
+    }
+
     /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
     /// ([`raw_views`]).
     pub fn heap_handle_at(

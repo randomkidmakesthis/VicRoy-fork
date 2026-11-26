@@ -9404,6 +9404,7 @@ impl Meter {
                 vram_used_mb = vram.map_or(0.0, |stats| stats[1] as f64 / mib),
                 vram_budget_mb = vram.map_or(0.0, |stats| stats[0] as f64 / mib),
                 vram_shared_mb = vram.map_or(0.0, |stats| stats[3] as f64 / mib),
+                title_windows_vram_mb = crate::shadow::mapped_window_bytes() as f64 / mib,
                 "performance window"
             );
             if spikes_over_50_ms > 0 {

@@ -504,16 +504,48 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 /// instead of 36; filling them costs the CPU what it did.
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
+/// [`window_room_for`], which this comes before. `auto` opts into a budget-based
+/// limit: 0 MiB through 12 GiB, 4 GiB above 12 GiB, and 6 GiB above 20 GiB.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let value = std::env::var("VICTORY_WINDOWS_BAR_MB").unwrap_or_default();
+        let mb = if value.trim().eq_ignore_ascii_case("auto") {
+            let budget = host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+            let mb = auto_windows_bar_mb(budget);
+            tracing::info!(
+                vram_budget_mb = budget.map(|bytes| bytes >> 20),
+                windows_bar_mb = mb,
+                "title-memory windows mapped in card memory (VICTORY_WINDOWS_BAR_MB=auto)"
+            );
+            mb
+        } else {
+            value.trim().parse::<u64>().unwrap_or(0)
+        };
+        mb.saturating_mul(1 << 20)
     })
+}
+
+/// `VICTORY_WINDOWS_BAR_MB=auto`, based on the local-memory budget reported
+/// by the graphics runtime. Unknown and up-to-12-GiB budgets keep the feature
+/// off because textures need the card's space; 16-GiB-class cards request 4
+/// GiB for the title's roughly 3–3.5 GiB of windows, and larger cards request 6.
+fn auto_windows_bar_mb(local_vram_budget: Option<u64>) -> u64 {
+    const GIB: u64 = 1 << 30;
+    match local_vram_budget {
+        Some(bytes) if bytes > 20 * GIB => 6 * 1024,
+        Some(bytes) if bytes > 12 * GIB => 4 * 1024,
+        _ => 0,
+    }
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of title-memory windows currently backed by CPU-mapped VRAM.
+pub(crate) fn mapped_window_bytes() -> u64 {
+    WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+}
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
