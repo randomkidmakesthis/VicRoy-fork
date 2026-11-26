@@ -22,6 +22,7 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -80,17 +81,22 @@ impl Pending {
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
-            let made = if is_bad_key(&self.key) {
-                SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
-                None
-            } else {
+            let made = catch_unwind(AssertUnwindSafe(|| {
+                if is_bad_key(&self.key) {
+                    SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
+                    return None;
+                }
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
                 let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
-            };
+            }))
+            .unwrap_or_else(|_| {
+                tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                None
+            });
             let _ = self.made.set(made);
         }
         let (lock, done) = &DONE;
