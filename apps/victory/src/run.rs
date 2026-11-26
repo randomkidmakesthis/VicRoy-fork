@@ -58,6 +58,17 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    let fsr_series_s = std::env::var("VICTORY_FSR_SERIES_S").is_ok_and(|value| value == "1");
+    anyhow::ensure!(
+        !(fsr.is_some() && fsr_series_s),
+        "choose either the Series S FSR profile or the Series X 4K FSR profile"
+    );
+    if fsr_series_s {
+        anyhow::ensure!(
+            matches!(console, Console::SeriesS),
+            "the Series S FSR profile requires --console series-s"
+        );
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -68,6 +79,20 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if fsr_series_s {
+        let dir = cfg.fidelityfx_dir.as_deref().context(
+            "Series S FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+        )?;
+        victory_hle::modules::fidelityfx::use_host_dir(dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("loading Series S FSR 4.1.2 from {}", dir.display()))?;
+        // Keep the Series S input/output pair fixed at 720p/1080p, which is
+        // FSR Quality's 2/3 scale. The title's resolution patch selects renderer 7.
+        unsafe { std::env::set_var("VICTORY_UPSCALER", "7") };
+        unsafe { std::env::set_var("VICTORY_OUTPUT", "1920x1080") };
+        unsafe { std::env::set_var("VICTORY_FFX_SCALE", "0.6666667") };
+        tracing::info!(renderer = 7, input = ?[1280, 720], output = ?[1920, 1080], "Selected FSR 4.1.2 on the Series S profile");
+    }
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
         fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;

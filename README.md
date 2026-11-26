@@ -94,6 +94,14 @@ Copy-Item victory.example.toml victory.toml # edit local paths; keep this file p
 .\scripts\play.ps1 -Exe "C:\path\to\game_scarlett_master.exe" -Build release -Console series-s
 ```
 
+Each run saves a local log to `%LOCALAPPDATA%\victory\logs` (by default).
+The log path is printed at startup and can be changed with `VICTORY_LOG_DIR`.
+It records per-second FPS, frame-time percentiles and spikes, CPU submission
+and GPU time, draw/drop counts, process/system memory, VRAM use, and explicit
+performance switches. Local paths and arbitrary `VICTORY_*` values are omitted.
+Logs stay on the PC; they are not uploaded. Share the relevant `.log` file
+when asking for help so a screenshot is not needed for these measurements.
+
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
@@ -106,9 +114,14 @@ For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
 and `performance` selects 1920×1080. All three output 3840×2160. With
 `victory run` directly, set `VICTORY_FSR_4K` to the preset name.
+For the Series S profile, run `scripts\play.ps1 -Exe <path> -Console series-s -FsrSeriesS`
+to select FSR 4.1.2 Quality at 1280×720 input and 1920×1080 output. Both
+profiles require the signed PC upscaler DLL described above.
 The log reports the provider at context creation and the actual input and
 output sizes at the first successful temporal dispatch. The title profile
 and PC FidelityFX bridge were ported from [DexNom/VIctory](https://github.com/DexNom/VIctory/commit/ab34a8b21477c94da2a6cf07249138e8bc84602e).
+Frame Generation is not implemented in this fork yet; the current host bridge
+supports the upscaler effect only.
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter

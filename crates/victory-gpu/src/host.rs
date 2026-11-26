@@ -9256,6 +9256,8 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
 struct Meter {
     last_present: windows::core::HRESULT,
     since: std::time::Instant,
+    last_frame: Option<std::time::Instant>,
+    frame_times_ms: Vec<f64>,
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
@@ -9271,6 +9273,8 @@ impl Meter {
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
             since: now,
+            last_frame: None,
+            frame_times_ms: Vec::with_capacity(120),
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
@@ -9305,6 +9309,11 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        let now = std::time::Instant::now();
+        if let Some(previous) = self.last_frame.replace(now) {
+            self.frame_times_ms
+                .push(now.duration_since(previous).as_secs_f64() * 1000.0);
+        }
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -9319,6 +9328,8 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        let frame_times_ms = std::mem::take(&mut self.frame_times_ms);
+        self.frame_times_ms.reserve(120);
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
@@ -9349,6 +9360,62 @@ impl Meter {
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
             let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
+            let mut sorted_frame_times = frame_times_ms;
+            sorted_frame_times.sort_by(|a, b| a.total_cmp(b));
+            let percentile_ms = |percentile: usize| {
+                sorted_frame_times
+                    .get((sorted_frame_times.len().saturating_sub(1) * percentile) / 100)
+                    .copied()
+                    .unwrap_or(ms)
+            };
+            let p50_ms = percentile_ms(50);
+            let p95_ms = percentile_ms(95);
+            let p99_ms = percentile_ms(99);
+            let max_frame_ms = sorted_frame_times.last().copied().unwrap_or(ms);
+            let spikes_over_33_ms = sorted_frame_times.iter().filter(|&&value| value > 33.3).count();
+            let spikes_over_50_ms = sorted_frame_times.iter().filter(|&&value| value > 50.0).count();
+            let spikes_over_100_ms = sorted_frame_times.iter().filter(|&&value| value > 100.0).count();
+            let ram = ram_sample();
+            let vram = host().and_then(|device| device.video_memory());
+            let mib = (1u64 << 20) as f64;
+            tracing::info!(
+                target: "victory_perf",
+                window_s = elapsed.as_secs_f64(),
+                frames,
+                fps,
+                frame_ms_avg = ms,
+                frame_ms_p50 = p50_ms,
+                frame_ms_p95 = p95_ms,
+                frame_ms_p99 = p99_ms,
+                frame_ms_max = max_frame_ms,
+                frames_over_33ms = spikes_over_33_ms,
+                frames_over_50ms = spikes_over_50_ms,
+                frames_over_100ms = spikes_over_100_ms,
+                submit_cpu_ms = cpu,
+                gpu_ms = gpu,
+                draws_per_frame = draws,
+                dropped_per_frame = dropped,
+                process_working_set_mb = ram.map_or(0.0, |stats| stats.0 as f64 / mib),
+                process_commit_mb = ram.map_or(0.0, |stats| stats.1 as f64 / mib),
+                system_ram_used_mb = ram.map_or(0.0, |stats| stats.4.saturating_sub(stats.2) as f64 / mib),
+                system_ram_total_mb = ram.map_or(0.0, |stats| stats.4 as f64 / mib),
+                system_commit_used_mb = ram.map_or(0.0, |stats| stats.5.saturating_sub(stats.3) as f64 / mib),
+                system_commit_total_mb = ram.map_or(0.0, |stats| stats.5 as f64 / mib),
+                vram_used_mb = vram.map_or(0.0, |stats| stats[1] as f64 / mib),
+                vram_budget_mb = vram.map_or(0.0, |stats| stats[0] as f64 / mib),
+                vram_shared_mb = vram.map_or(0.0, |stats| stats[3] as f64 / mib),
+                "performance window"
+            );
+            if spikes_over_50_ms > 0 {
+                tracing::warn!(
+                    target: "victory_perf",
+                    frames_over_50ms = spikes_over_50_ms,
+                    frames_over_100ms = spikes_over_100_ms,
+                    frame_ms_p95 = p95_ms,
+                    frame_ms_max = max_frame_ms,
+                    "frame-time spikes in the last window"
+                );
+            }
             tracing::info!(
                 "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
             );
