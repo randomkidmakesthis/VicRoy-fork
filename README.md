@@ -1,8 +1,8 @@
 # Victory Royale | RDNA 4
 
-**An RDNA 4-focused community fork of [VIctory](https://github.com/Marvisak/VIctory), targeting AMD Radeon RX 9000 GPUs.**
+**A community fork of [VIctory](https://github.com/Marvisak/VIctory), focused on AMD CPUs paired with AMD RDNA 4 Radeon GPUs (RX 9000 series).**
 
-This repository builds on [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and the work of VIctory's upstream contributors. The aim here is to measure compatibility, image quality, frame pacing, and performance on RDNA 4 hardware, starting with one Radeon RX 9060 XT system.
+This repository builds on [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and the work of VIctory's upstream contributors. The aim is to measure compatibility, image quality, frame pacing, and performance across AMD CPU and RDNA 4 GPU combinations. The first test system is a Ryzen 5 5600X with a Radeon RX 9060 XT; results from it are one hardware data point, not a claim about every AMD system.
 
 This is an experimental compatibility project, not an official PC release or a promise of a particular frame rate. It contains no game files, code, or assets. You need your own copy of the game; the project is not affiliated with or endorsed by the game's developer or publisher.
 
@@ -25,7 +25,7 @@ The first prison scene loads and is playable on the test system. Informal observ
 2. **Protect rendering correctness.** Change one renderer option at a time and check character details, textures, and other scene elements before keeping a change.
 3. **Find the limiting work.** Separate CPU submission, GPU rendering, shader compilation, and texture streaming costs before tuning them.
 4. **Improve frame pacing and image quality together.** Track camera-motion stutter, ghosting, artifacts, and sharpness while testing resolution and supported upscaling paths.
-5. **Validate on more RDNA 4 systems.** Treat results from the RX 9060 XT as one hardware data point until other RX 9000 GPUs are tested.
+5. **Validate across AMD builds.** Compare different AMD CPUs with RDNA 4 Radeon GPUs, and keep results tied to the exact CPU, GPU, memory, driver, and game profile tested.
 
 Changes are retained only when measurements show a repeatable improvement without new rendering or stability problems.
 
