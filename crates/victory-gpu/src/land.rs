@@ -47,12 +47,14 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
+/// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`;
+/// by default by the processor's cores, `crate::cores::pool`, 2 to 8: 6 of 8
+/// cores, where a quarter of the logical processors, at most 4, gave 4).
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        asked.unwrap_or_else(|| crate::cores::pool(2, 8)).clamp(1, 16)
     })
 }
 
@@ -203,6 +205,18 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// Batches posted so far, for helpers awake between them.
+    posted: std::sync::atomic::AtomicUsize,
+}
+
+/// How long a helper with nothing to do stays awake, in microseconds
+/// (`VICTORY_LAND_SPIN`; by default `crate::cores::spin_default`: 200 with
+/// eight cores or more, else 0, not at all).
+fn spin_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_LAND_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(crate::cores::spin_default)
+    })
 }
 
 struct State {
@@ -234,6 +248,7 @@ impl Pool {
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            posted: std::sync::atomic::AtomicUsize::new(0),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -253,6 +268,27 @@ impl Pool {
         let mut state = self.state();
         loop {
             let Some((work, i)) = take(&mut state) else {
+                // Awake a little while first (`VICTORY_LAND_SPIN`): asleep, a
+                // helper is woken in 50 us and more, and batches come one
+                // after another. Whatever comes meanwhile is taken under the
+                // lock below, before any wait.
+                let most = spin_us();
+                if most > 0 {
+                    let posted = self.posted.load(std::sync::atomic::Ordering::Acquire);
+                    drop(state);
+                    let began = std::time::Instant::now();
+                    while self.posted.load(std::sync::atomic::Ordering::Acquire) == posted
+                        && (began.elapsed().as_micros() as u64) < most
+                    {
+                        for _ in 0..16 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    state = self.state();
+                    if self.posted.load(std::sync::atomic::Ordering::Acquire) != posted {
+                        continue;
+                    }
+                }
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
@@ -285,6 +321,7 @@ impl Pool {
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
         (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        self.posted.fetch_add(1, std::sync::atomic::Ordering::Release);
         drop(state);
         if count > self.threads {
             self.more.notify_all();
@@ -329,18 +366,24 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`VICTORY_UNDER_THREADS`, 6 with this one).
+/// (`VICTORY_UNDER_THREADS`; by default by the processor's cores,
+/// `crate::cores::pool`, 2 to 8, with this one: 6 of 8 cores, as before).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
+        let threads = std::env::var("VICTORY_UNDER_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| crate::cores::pool(2, 8));
         Pool::new("victory-under", threads.clamp(1, 16))
     })
     .each(count, f);
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
+/// kept for making descriptors (`VICTORY_VIEW_THREADS`; by default by the
+/// processor's cores, `crate::cores::pool`, with this one: for records 2 to
+/// 8, for views two thirds of that, as 6 and 4 of 8 cores were before; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as
 /// bytes, are others than those for the views picked by index: submissions
 /// wait for the first, lists for the second, and each kept the other waiting.
@@ -348,7 +391,10 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
+                let pool = crate::cores::pool(2, 8);
+                if records { pool } else { (pool * 2 / 3).max(2) }
+            });
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);

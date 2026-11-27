@@ -1520,11 +1520,14 @@ struct Workers {
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
-/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
-/// more, 95 times a frame.
+/// most (by default `crate::cores::spin_default`: 200 with eight cores or
+/// more, else 0, not at all): asleep, a thread is woken in 50 us and more,
+/// 95 times a frame.
 fn spin(there: impl Fn() -> bool) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(crate::cores::spin_default)
+    });
     if most == 0 {
         return;
     }
@@ -1536,9 +1539,15 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS=<n>`; by
+/// default by the processor's cores, `crate::cores::pool`, 2 to 8: 6 of 8
+/// cores, where a quarter of the logical processors gave 4).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse().ok());
+        asked.unwrap_or_else(|| crate::cores::pool(2, 8)).clamp(1, 16)
+    })
 }
 
 fn workers() -> &'static Workers {

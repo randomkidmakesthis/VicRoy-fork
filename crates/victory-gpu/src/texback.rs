@@ -124,9 +124,63 @@ impl Target {
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
 }
 
+/// Read-back buffers whose lists have run and been reset, by size, to use
+/// again (`VICTORY_READBACK_POOL=0`: each made anew and let go, as before).
+///
+/// Every list in which shaders write one of the kinds copied back made a
+/// committed read-back buffer of its own when it closed: some 190 a second in
+/// the world (the line below every 128 landings came 1.5 times a second), and
+/// making them was 4 % of the samples of the threads that translate lists
+/// (profile of 2026-11-26, RX 9060 XT), each one an allocation the system
+/// maps into the card's address space before the lists after it can run.
+static POOL: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+/// Buffers kept idle, at most (a few frames of them, a megabyte or less each).
+const POOL_MOST: usize = 128;
+/// Since the start: buffers made, buffers used again.
+static POOLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READBACK_POOL").is_none_or(|v| v != "0"))
+}
+
+/// A read-back buffer of `total` bytes or more, and its size.
+fn take_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
+    if !pool_on() {
+        return host.read_back_buffer(total).map(|b| (b, total));
+    }
+    // A few sizes in all (the kinds are few): powers of two from 64 KiB.
+    let size = total.max(64 << 10).checked_next_power_of_two()?;
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = pool.iter().position(|(s, _)| *s == size) {
+        POOLED[1].fetch_add(1, Ordering::Relaxed);
+        let (size, buffer) = pool.swap_remove(i);
+        return Some((buffer, size));
+    }
+    drop(pool);
+    POOLED[0].fetch_add(1, Ordering::Relaxed);
+    host.read_back_buffer(size).map(|b| (b, size))
+}
+
+/// The list that copied into `backs` has run and is being reset: nothing
+/// writes their buffers any more, and they were landed.
+pub(crate) fn give_back(backs: Vec<Back>) {
+    if !pool_on() || backs.is_empty() {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for back in backs {
+        if pool.len() < POOL_MOST {
+            pool.push((back.size, back.buffer));
+        }
+    }
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    /// The buffer's size ([`take_buffer`]).
+    size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -177,7 +231,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let (buffer, size) = take_buffer(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +248,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, size, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -244,7 +298,8 @@ pub(crate) fn land(back: &Back) {
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        let [made, again] = [0, 1].map(|i| POOLED[i].load(Ordering::Relaxed));
+        tracing::info!(copied, bytes = size, buffers_made = made, used_again = again, "texture readback landed (VICTORY_READBACK_POOL)");
     }
 }
 

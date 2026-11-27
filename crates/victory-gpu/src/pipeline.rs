@@ -478,6 +478,107 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
+/// Why a draw or dispatch was dropped, for the per-frame reason census
+/// (`VICTORY_DROP_CENSUS=1`).
+#[cfg(all(windows, feature = "diagnostics"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DropKind {
+    /// The pipeline was queued but not made within the frame's wait budget.
+    Making,
+    /// A shader did not translate, or the host refused the pipeline.
+    Refused,
+    /// The pipeline is on `warm-bad.txt` (the driver's compiler crashed on
+    /// it before).
+    WarmBad,
+    /// A container the title does not use on the host: the ray-tracing
+    /// structure builder, or merged/unsupported geometry stages.
+    RtOrMerged,
+    /// The pipeline exists, but a descriptor table, root view or other
+    /// resource could not be bound.
+    Resource,
+    /// A recorded command was lost at submission.
+    Late,
+    /// Anything else (a draw with no pipeline set, a forced skip).
+    Other,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+impl DropKind {
+    pub(crate) const ALL: [DropKind; 7] = [
+        DropKind::Making,
+        DropKind::Refused,
+        DropKind::WarmBad,
+        DropKind::RtOrMerged,
+        DropKind::Resource,
+        DropKind::Late,
+        DropKind::Other,
+    ];
+    pub(crate) const COUNT: usize = Self::ALL.len();
+
+    fn index(self) -> usize {
+        match self {
+            DropKind::Making => 0,
+            DropKind::Refused => 1,
+            DropKind::WarmBad => 2,
+            DropKind::RtOrMerged => 3,
+            DropKind::Resource => 4,
+            DropKind::Late => 5,
+            DropKind::Other => 6,
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            DropKind::Making => "making",
+            DropKind::Refused => "refused",
+            DropKind::WarmBad => "warm_bad",
+            DropKind::RtOrMerged => "rt_merged_unused",
+            DropKind::Resource => "resource",
+            DropKind::Late => "late",
+            DropKind::Other => "other",
+        }
+    }
+
+    /// The kind of a [`note_why`] reason. The prefixes are the ones
+    /// [`note_drop`] and [`make::missing`] write.
+    fn of(why: &str) -> DropKind {
+        let why = why.trim();
+        if why.starts_with("being made") {
+            DropKind::Making
+        } else if why.starts_with("warm-bad") {
+            DropKind::WarmBad
+        } else if why.starts_with("unused container") || why.contains("ray-tracing structure builder") {
+            DropKind::RtOrMerged
+        } else if why.starts_with("resource:") {
+            DropKind::Resource
+        } else if why.starts_with("late submission:") {
+            DropKind::Late
+        } else if why.starts_with("refused")
+            || why.starts_with("untranslated")
+            || ["vertex", "pixel", "compute", "mesh", "hull", "domain", "geometry"]
+                .iter()
+                .any(|stage| why.starts_with(stage) && why.as_bytes().get(stage.len()) == Some(&b' '))
+        {
+            DropKind::Refused
+        } else {
+            DropKind::Other
+        }
+    }
+}
+
+/// Whether the reason census is printed and counted
+/// (`VICTORY_DROP_CENSUS=1`; off by default, and no lock or classification
+/// is taken when it is off).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DROP_CENSUS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Drops by [`DropKind`] since the last [`take_census`] (census only).
+#[cfg(all(windows, feature = "diagnostics"))]
+static CENSUS: Mutex<[u64; DropKind::COUNT]> = Mutex::new([0; DropKind::COUNT]);
+
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
@@ -525,24 +626,80 @@ pub(crate) fn is_skipped(this: This) -> bool {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
+        "no pipeline set".to_owned()
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+        if let Some(hash) = skipped_shader(p) {
+            format!("skipped shader {hash}")
+        } else if let Some(missing) = make::missing(&p.host) {
+            // A pipeline with a stage the host does not translate (the
+            // console's merged geometry stages) is an unused container, not
+            // a translated shader that failed. A pipeline still being made,
+            // or one on the bad list, keeps its own reason.
+            let merged: Vec<String> = p
+                .shaders
+                .iter()
+                .filter(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh" | "compute"))
+                .map(|s| format!("{} {}", s.stage, s.hash))
+                .collect();
+            if !merged.is_empty() && missing.starts_with("refused") {
+                format!("unused container: merged geometry stage {}", merged.join(" + "))
+            } else {
+                missing
+            }
+        } else {
+            // The pipeline is made, so the drop is at binding time: a
+            // descriptor table without a free slot, a root view without a
+            // host copy, or another resource the draw asked for.
+            "resource: a draw or dispatch whose binding was refused (descriptor table or other resource)"
+                .to_owned()
+        }
     };
-    if let Some(why) = why {
-        note_why(why);
-    }
+    note_why(why);
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {
+    // The reason census has no cost when off: no classification and no
+    // second lock are taken then.
+    let kind = census_on().then(|| DropKind::of(&why));
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+    drop(drops);
+    if let Some(kind) = kind {
+        let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        census[kind.index()] += 1;
+    }
+}
+
+/// The drops counted since the last call, by [`DropKind`], or `None` when
+/// the census is off (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn take_census() -> Option<[u64; DropKind::COUNT]> {
+    if !census_on() {
+        return None;
+    }
+    let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    Some(std::mem::take(&mut *census))
+}
+
+/// The reason census as one line, counts per frame, for the frame log
+/// (diagnostics). `frames` is the window's frame count.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn census_line(counts: &[u64; DropKind::COUNT], frames: f64) -> String {
+    let frames = frames.max(1.0);
+    let total: u64 = counts.iter().sum();
+    let mut line = format!("drop census: dropped_per_frame={:.1}", total as f64 / frames);
+    for kind in DropKind::ALL {
+        line.push_str(&format!(
+            " {}={:.1}",
+            kind.key(),
+            counts[kind.index()] as f64 / frames
+        ));
+    }
+    line
 }
 
 /// The drops counted since the last call, most first (diagnostics).
@@ -814,6 +971,56 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// The reason census separates the drops the census exists for, and
+    /// prints one parseable line of counts per frame.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn drop_census_classifies_reasons_and_prints_counts() {
+        use super::DropKind;
+        assert_eq!(DropKind::of("being made"), DropKind::Making);
+        assert_eq!(DropKind::of("warm-bad: [\"compute abcd\"]"), DropKind::WarmBad);
+        assert_eq!(
+            DropKind::of("unused container: merged geometry stage geometry 0123456789abcdef"),
+            DropKind::RtOrMerged
+        );
+        assert_eq!(
+            DropKind::of("a stage of the ray-tracing structure builder, which is off"),
+            DropKind::RtOrMerged
+        );
+        assert_eq!(
+            DropKind::of("resource: a draw or dispatch whose binding was refused"),
+            DropKind::Resource
+        );
+        assert_eq!(
+            DropKind::of("late submission: no host list"),
+            DropKind::Late
+        );
+        assert_eq!(
+            DropKind::of("refused [\"vertex 0123456789abcdef\"]"),
+            DropKind::Refused
+        );
+        assert_eq!(
+            DropKind::of("vertex 0123456789abcdef + pixel fedcba9876543210"),
+            DropKind::Refused
+        );
+        assert_eq!(DropKind::of("no pipeline set"), DropKind::Other);
+
+        let counts = [5, 3, 1, 198, 7, 2, 4];
+        let line = super::census_line(&counts, 10.0);
+        assert!(line.starts_with("drop census: dropped_per_frame=22.0"), "{line}");
+        for expected in [
+            "making=0.5",
+            "refused=0.3",
+            "warm_bad=0.1",
+            "rt_merged_unused=19.8",
+            "resource=0.7",
+            "late=0.2",
+            "other=0.4",
+        ] {
+            assert!(line.contains(expected), "{expected} missing from {line}");
+        }
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)

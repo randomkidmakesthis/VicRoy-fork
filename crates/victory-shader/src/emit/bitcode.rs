@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub mod census;
 pub mod opt;
@@ -331,6 +331,577 @@ impl Module {
         if let (V::Const(o), V::Const(n)) = (old, new) {
             self.consts[o as usize] = self.consts[n as usize].clone();
         }
+    }
+
+    /// Every read of `old` reads `new` instead.
+    fn replace_uses(&mut self, old: V, new: V) {
+        for inst in &mut self.insts {
+            for_each_operand_mut(&mut inst.op, |v| {
+                if *v == old {
+                    *v = new;
+                }
+            });
+        }
+        for b in &mut self.blocks {
+            if let Some(Term::CondBr(c, ..)) = &mut b.term
+                && *c == old
+            {
+                *c = new;
+            }
+        }
+        for md in &mut self.mds {
+            if let MdDef::Value(_, v) = md
+                && *v == old
+            {
+                *v = new;
+            }
+        }
+    }
+
+    /// Debugging: inserts `discard(false)` every `every` instructions in each
+    /// block (a side-effecting instruction the driver cannot move across; it
+    /// never discards, so the values are unchanged).
+    pub fn insert_discards(&mut self, every: usize) -> usize {
+        let Some(&discard) = self.func_ids.get("dx.op.discard.i1") else { return 0 };
+        let every = every.max(1);
+        let (op82, no) = (self.i32(82), self.bool(false));
+        let void = self.void();
+        let mut made = 0;
+        for bi in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[bi].body);
+            let mut new = Vec::with_capacity(body.len() + body.len() / every);
+            for (k, id) in body.into_iter().enumerate() {
+                if k > 0 && k % every == 0 {
+                    let i = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: void,
+                        op: Op::Call(discard, vec![op82, no]),
+                    });
+                    new.push(i);
+                    made += 1;
+                }
+                new.push(id);
+            }
+            self.blocks[bi].body = new;
+        }
+        made
+    }
+
+    /// An instruction inserted at `at` in `block`'s body (not counted for
+    /// liveness yet; [`Module::write`] walks the body).
+    fn insert_inst(&mut self, block: usize, at: usize, ty: Ty, op: Op) -> V {
+        let i = self.insts.len() as u32;
+        self.insts.push(Inst { ty, op });
+        let at = at.min(self.blocks[block].body.len());
+        self.blocks[block].body.insert(at, i);
+        V::Inst(i)
+    }
+
+    /// Debugging: moves the n-th `dx.op.sample` (0-based) and its
+    /// `extractvalue`s to the block that first reads one of those values,
+    /// as `sampleLevel` with level 0. Not the implicit level: only for
+    /// bisecting a driver-compiler crash by where a value is defined.
+    pub fn sink_sample(&mut self, nth: usize) -> usize {
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else { return 0 };
+        let Some(&level) = self.func_ids.get("dx.op.sampleLevel.f32") else { return 0 };
+        let mut calls = Vec::new();
+        for (bi, b) in self.blocks.iter().enumerate() {
+            for &id in &b.body {
+                if let Op::Call(f, _) = &self.insts[id as usize].op
+                    && *f == sample
+                {
+                    calls.push((bi, id));
+                }
+            }
+        }
+        let Some(&(src, call)) = calls.get(nth) else { return 0 };
+        // The extractvalues of this call, and the values they make.
+        let mut extracts = Vec::new();
+        for &id in &self.blocks[src].body {
+            if let Op::Extract(v, index) = &self.insts[id as usize].op
+                && *v == V::Inst(call)
+            {
+                extracts.push((id, *index));
+            }
+        }
+        if extracts.is_empty() {
+            return 0;
+        }
+        let made: Vec<V> = extracts.iter().map(|&(id, _)| V::Inst(id)).collect();
+        // The first block other than the sample's that reads one of them.
+        let mut target = None;
+        'blocks: for (bi, b) in self.blocks.iter().enumerate() {
+            if bi == src {
+                continue;
+            }
+            for (at, &id) in b.body.iter().enumerate() {
+                let mut uses = false;
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if made.contains(&v) {
+                        uses = true;
+                    }
+                });
+                if uses {
+                    target = Some((bi, at));
+                    break 'blocks;
+                }
+            }
+        }
+        let Some((dst, at)) = target else { return 0 };
+        let Op::Call(_, args) = &self.insts[call as usize].op else { return 0 };
+        let mut args = args.clone();
+        if let Some(last) = args.last_mut() {
+            *last = self.f32(0);
+        }
+        let ret = self.type_of(V::Inst(call));
+        let new_call = self.insert_inst(dst, at, ret, Op::Call(level, args));
+        let mut new_extracts = Vec::new();
+        for &(_, index) in &extracts {
+            let ty = self.type_of(V::Inst(extracts[new_extracts.len()].0));
+            let e = self.insert_inst(
+                dst,
+                at + 1 + new_extracts.len(),
+                ty,
+                Op::Extract(new_call, index),
+            );
+            new_extracts.push((e, index));
+        }
+        for ((old, _), (new, _)) in extracts.iter().zip(&new_extracts) {
+            self.replace_uses(V::Inst(*old), *new);
+        }
+        // The old sample and its extractvalues are dead now.
+        self.blocks[src].body.retain(|id| {
+            *id != call && !extracts.iter().any(|&(e, _)| e == *id)
+        });
+        1
+    }
+
+    /// The CFG's successors, one list per block.
+    fn graph(&self) -> Vec<Vec<usize>> {
+        self.blocks
+            .iter()
+            .map(|b| successors(b.term).to_vec())
+            .collect()
+    }
+
+    /// Blocks reached from `start`, and their distances.
+    fn bfs(&self, succ: &[Vec<usize>], start: usize) -> (Vec<bool>, Vec<usize>) {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut dist = vec![usize::MAX; self.blocks.len()];
+        let mut queue = VecDeque::new();
+        seen[start] = true;
+        dist[start] = 0;
+        queue.push_back(start);
+        while let Some(v) = queue.pop_front() {
+            for &w in &succ[v] {
+                if !seen[w] {
+                    seen[w] = true;
+                    dist[w] = dist[v] + 1;
+                    queue.push_back(w);
+                }
+            }
+        }
+        (seen, dist)
+    }
+
+    /// `dom[b][a]`: every path from the entry to `b` passes `a`.
+    fn dominators(&self, succ: &[Vec<usize>]) -> Vec<Vec<bool>> {
+        let n = self.blocks.len();
+        let mut dom = vec![vec![false; n]; n];
+        for b in 0..n {
+            dom[b][b] = true;
+        }
+        for a in 0..n {
+            dom[0][a] = true;
+        }
+        let preds: Vec<Vec<usize>> = (0..n)
+            .map(|b| (0..n).filter(|&p| succ[p].contains(&b)).collect())
+            .collect();
+        loop {
+            let mut changed = false;
+            for b in 1..n {
+                let mut new = vec![true; n];
+                if preds[b].is_empty() {
+                    new = vec![false; n];
+                } else {
+                    for a in 0..n {
+                        new[a] = preds[b].iter().all(|&p| dom[p][a]);
+                    }
+                }
+                new[b] = true;
+                if new != dom[b] {
+                    dom[b] = new;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        dom
+    }
+
+    /// Blocks on a control-flow cycle.
+    fn cyclic_blocks(&self, succ: &[Vec<usize>]) -> Vec<bool> {
+        let n = self.blocks.len();
+        let mut index = vec![usize::MAX; n];
+        let mut low = vec![0; n];
+        let mut on = vec![false; n];
+        let mut stack = Vec::new();
+        let mut cyclic = vec![false; n];
+        let mut next = 0;
+        fn visit(
+            v: usize,
+            succ: &[Vec<usize>],
+            index: &mut [usize],
+            low: &mut [usize],
+            on: &mut [bool],
+            stack: &mut Vec<usize>,
+            cyclic: &mut [bool],
+            next: &mut usize,
+        ) {
+            index[v] = *next;
+            low[v] = *next;
+            *next += 1;
+            stack.push(v);
+            on[v] = true;
+            for &w in &succ[v] {
+                if index[w] == usize::MAX {
+                    visit(w, succ, index, low, on, stack, cyclic, next);
+                    low[v] = low[v].min(low[w]);
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            }
+            if low[v] == index[v] {
+                let mut comp = Vec::new();
+                loop {
+                    let w = stack.pop().unwrap();
+                    on[w] = false;
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if comp.len() > 1 || succ[v].contains(&v) {
+                    for w in comp {
+                        cyclic[w] = true;
+                    }
+                }
+            }
+        }
+        for v in 0..n {
+            if index[v] == usize::MAX {
+                visit(v, succ, &mut index, &mut low, &mut on, &mut stack, &mut cyclic, &mut next);
+            }
+        }
+        cyclic
+    }
+
+    /// The driver's compiler crashes in its machine scheduler on a sample
+    /// whose result lives across a whole divergent region (the cad3 pixel
+    /// shader). This moves such a sample, its `extractvalue`s and the casts
+    /// between them to the first block both sides of the branch reach, so the
+    /// result is made where it is used. The branch reconverges there, so the
+    /// same lanes are active and the implicit derivatives (and the mip level)
+    /// are the ones the sample at the old place would have picked. Values,
+    /// order and side effects are unchanged. Only samples outside a loop, in
+    /// a two-way branch, with no `discard` on either arm, and whose values are
+    /// all used after the merge are moved.
+    pub fn sink_samples_to_merge(&mut self) -> usize {
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else { return 0 };
+        let succ = self.graph();
+        let cyclic = self.cyclic_blocks(&succ);
+        let dom = self.dominators(&succ);
+        let n = self.blocks.len();
+        let mut made = 0;
+        for src in 0..n {
+            if cyclic[src] || succ[src].len() != 2 {
+                continue;
+            }
+            let (ra, da) = self.bfs(&succ, succ[src][0]);
+            let (rb, db) = self.bfs(&succ, succ[src][1]);
+            let mut dst = None;
+            let mut best = usize::MAX;
+            for k in 0..n {
+                if k != src && ra[k] && rb[k] {
+                    let score = da[k].max(db[k]);
+                    if score < best {
+                        best = score;
+                        dst = Some(k);
+                    }
+                }
+            }
+            let Some(dst) = dst else { continue };
+            if cyclic[dst] || !dom[dst][src] {
+                continue;
+            }
+            // No lane may leave between the sample and the merge.
+            let mut leaves = false;
+            for b in 0..n {
+                if b == dst || !dom[b][src] || !dom[dst][b] {
+                    continue;
+                }
+                for &id in &self.blocks[b].body {
+                    if let Op::Call(f, _) = &self.insts[id as usize].op
+                        && self.funcs[*f as usize].name.starts_with("dx.op.discard")
+                    {
+                        leaves = true;
+                    }
+                }
+            }
+            if leaves {
+                continue;
+            }
+            let body = self.blocks[src].body.clone();
+            for (pos, &call) in body.iter().enumerate() {
+                if !matches!(&self.insts[call as usize].op, Op::Call(f, _) if *f == sample) {
+                    continue;
+                }
+                // The sample and the pure extracts/casts that read it.
+                let mut set = vec![call];
+                let mut ok = true;
+                for &id in body.iter().skip(pos + 1) {
+                    let mut reads = false;
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(i) = v
+                            && set.contains(&i)
+                        {
+                            reads = true;
+                        }
+                    });
+                    if reads {
+                        match &self.insts[id as usize].op {
+                            Op::Extract(..) | Op::Cast(..) => set.push(id),
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                // A moved value may not be read in the source block outside
+                // the moved set (including by its branch), nor in a block the
+                // merge does not dominate.
+                let mut owner = vec![None; self.insts.len()];
+                for (bi, b) in self.blocks.iter().enumerate() {
+                    for &id in b.phis.iter().chain(&b.body) {
+                        owner[id as usize] = Some(bi);
+                    }
+                }
+                let mut outside = false;
+                for &id in &set {
+                    for (inst, inst_data) in self.insts.iter().enumerate() {
+                        for_each_operand(&inst_data.op, |v| {
+                            if v == V::Inst(id) {
+                                match owner[inst] {
+                                    Some(bi) if bi == src && !set.contains(&(inst as u32)) => ok = false,
+                                    Some(bi) if bi == src => {}
+                                    Some(bi) => {
+                                        outside = true;
+                                        if !dom[bi][dst] {
+                                            ok = false;
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        });
+                    }
+                    for b in &self.blocks {
+                        if let Some(Term::CondBr(c, ..)) = &b.term
+                            && *c == V::Inst(id)
+                        {
+                            outside = true;
+                            let bi = self.blocks.iter().position(|x| std::ptr::eq(x, b)).unwrap_or(0);
+                            if bi == src || !dom[bi][dst] {
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+                if !ok || !outside {
+                    continue;
+                }
+                // Move it: body entries keep their order; the insert point is
+                // after the merge block's phis (they are a separate list).
+                self.blocks[src].body.retain(|id| !set.contains(id));
+                let moved: Vec<u32> = body.iter().copied().filter(|id| set.contains(id)).collect();
+                for (k, id) in moved.iter().enumerate() {
+                    self.blocks[dst].body.insert(k, *id);
+                }
+                made += 1;
+                break;
+            }
+        }
+        made
+    }
+
+    /// Debugging: splits every basic block with more than `max` instructions
+    /// into a chain of blocks joined by unconditional branches. The values
+    /// computed and their order are unchanged; only the blocks the driver's
+    /// scheduler sees are smaller.
+    pub fn split_large_blocks(&mut self, max: usize) -> usize {
+        let max = max.max(1);
+        let mut made = 0;
+        let mut bi = 0;
+        while bi < self.blocks.len() {
+            while self.blocks[bi].body.len() > max {
+                let next = self.blocks.len();
+                let tail = self.blocks[bi].body.split_off(max);
+                let term = self.blocks[bi].term.take();
+                self.blocks[bi].term = Some(Term::Br(next));
+                self.blocks.push(Block {
+                    phis: Vec::new(),
+                    body: tail,
+                    term,
+                });
+                made += 1;
+            }
+            bi += 1;
+        }
+        made
+    }
+
+    /// Debugging: `dx.op.sample` calls in a block on a control-flow cycle
+    /// (or every one, with `loops_only` false) are made
+    /// `dx.op.sampleLevel` with level 0 (not the level an implicit sample
+    /// picks: only for bisecting a driver-compiler crash).
+    pub fn sample_level(&mut self, loops_only: bool) -> usize {
+        let n = self.blocks.len();
+        let succ: Vec<Vec<usize>> = self
+            .blocks
+            .iter()
+            .map(|b| successors(b.term).to_vec())
+            .collect();
+        // Tarjan's strongly connected components; a node on a cycle is one in
+        // a component of more than one, or with an edge to itself.
+        let mut index = vec![usize::MAX; n];
+        let mut low = vec![0; n];
+        let mut on = vec![false; n];
+        let mut stack = Vec::new();
+        let mut cyclic = vec![false; n];
+        let mut next = 0;
+        fn visit(
+            v: usize,
+            succ: &[Vec<usize>],
+            index: &mut [usize],
+            low: &mut [usize],
+            on: &mut [bool],
+            stack: &mut Vec<usize>,
+            cyclic: &mut [bool],
+            next: &mut usize,
+        ) {
+            index[v] = *next;
+            low[v] = *next;
+            *next += 1;
+            stack.push(v);
+            on[v] = true;
+            for &w in &succ[v] {
+                if index[w] == usize::MAX {
+                    visit(w, succ, index, low, on, stack, cyclic, next);
+                    low[v] = low[v].min(low[w]);
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            }
+            if low[v] == index[v] {
+                let mut comp = Vec::new();
+                loop {
+                    let w = stack.pop().unwrap();
+                    on[w] = false;
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if comp.len() > 1 || succ[v].contains(&v) {
+                    for w in comp {
+                        cyclic[w] = true;
+                    }
+                }
+            }
+        }
+        for v in 0..n {
+            if index[v] == usize::MAX {
+                visit(v, &succ, &mut index, &mut low, &mut on, &mut stack, &mut cyclic, &mut next);
+            }
+        }
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else { return 0 };
+        let Some(&level) = self.func_ids.get("dx.op.sampleLevel.f32") else { return 0 };
+        let zero = self.f32(0);
+        let mut hit = 0;
+        for (bi, b) in self.blocks.iter().enumerate() {
+            if loops_only && !cyclic[bi] {
+                continue;
+            }
+            for &id in &b.body {
+                if let Op::Call(f, args) = &mut self.insts[id as usize].op
+                    && *f == sample
+                {
+                    if let Some(last) = args.last_mut() {
+                        *last = zero;
+                    }
+                    *f = level;
+                    hit += 1;
+                }
+            }
+        }
+        hit
+    }
+
+    /// Debugging: every `dx.op` call whose name contains one of `patterns`
+    /// is removed; a result it made becomes `undef` (or is dropped, if
+    /// void). `name#n` removes only the n-th such call (0-based, in module
+    /// order). For bisecting a driver-compiler crash by shader construct; not
+    /// a translation (the module no longer computes the title's values).
+    pub fn strip_calls(&mut self, patterns: &[String]) -> usize {
+        // (base, occurrence or every)
+        let wanted: Vec<(&str, Option<usize>)> = patterns
+            .iter()
+            .map(|p| match p.rsplit_once('#') {
+                Some((base, n)) => (base, n.parse().ok()),
+                None => (p.as_str(), None),
+            })
+            .collect();
+        let mut seen = vec![0usize; wanted.len()];
+        let mut hit = Vec::new();
+        for b in &self.blocks {
+            for &id in b.phis.iter().chain(&b.body) {
+                if let Op::Call(f, _) = &self.insts[id as usize].op {
+                    let name = &self.funcs[*f as usize].name;
+                    for (k, (base, at)) in wanted.iter().enumerate() {
+                        if name.contains(base) {
+                            let n = seen[k];
+                            seen[k] += 1;
+                            if at.is_none_or(|at| at == n) {
+                                hit.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for &id in &hit {
+            let ty = self.insts[id as usize].ty;
+            if !self.is_void(ty) {
+                let u = self.undef(ty);
+                self.replace_uses(V::Inst(id), u);
+            }
+            self.tags.remove(&id);
+        }
+        // `VICTORY_STRIP_KEEP=1`: leave the calls in place (their results
+        // unused), to tell the instruction from the code that consumes it.
+        if !std::env::var_os("VICTORY_STRIP_KEEP").is_some_and(|v| v == "1") {
+            for b in &mut self.blocks {
+                b.phis.retain(|id| !hit.contains(id));
+                b.body.retain(|id| !hit.contains(id));
+            }
+        }
+        hit.len()
     }
 
     /// A function declaration (or `main` with `body`), found by name.
@@ -905,6 +1476,28 @@ const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
+
+/// Calls `f` with every value `op` reads, in operand order, for rewriting.
+fn for_each_operand_mut(op: &mut Op, mut f: impl FnMut(&mut V)) {
+    match op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+            f(a);
+            f(b);
+        }
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(v),
+        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+            f(a);
+            f(b);
+            f(c);
+        }
+        Op::Call(_, args) => args.iter_mut().for_each(f),
+        Op::Phi(inc) => inc.iter_mut().for_each(|x| f(&mut x.0)),
+        Op::Gep(_, p, idx) => {
+            f(p);
+            idx.iter_mut().for_each(f);
+        }
+    }
+}
 
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {

@@ -562,6 +562,51 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        // `VICTORY_SHADER_OD=1`: DXC's `DisableOptimizations` shader flag (bit
+        // 0), for a program the driver's compiler crashes on. It changes no
+        // value the shader computes, only what the driver's optimizer may do.
+        if std::env::var_os("VICTORY_SHADER_OD").is_some_and(|v| v == "1") {
+            self.flags |= 1;
+        }
+        // `VICTORY_STRIP=atomic,sample,...`: debugging only; removes the
+        // matching `dx.op` calls from the module to bisect a driver crash.
+        if let Ok(list) = std::env::var("VICTORY_STRIP") {
+            let patterns: Vec<String> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !patterns.is_empty() {
+                self.m.strip_calls(&patterns);
+            }
+        }
+        // `VICTORY_SAMPLE_LEVEL=loop|all`: debugging only; makes implicit-level
+        // samples explicit at level 0 (in loops, or everywhere).
+        if let Ok(which) = std::env::var("VICTORY_SAMPLE_LEVEL") {
+            match which.trim() {
+                "loop" => {
+                    self.m.sample_level(true);
+                }
+                "all" => {
+                    self.m.sample_level(false);
+                }
+                _ => {}
+            }
+        }
+        // `VICTORY_SHADER_FLAGS=<bits>`: further shader flags to try against a
+        // driver compiler crash (decimal or `0x` hex). Only forces bits; the
+        // feature bits the module needs are still set below.
+        if let Ok(value) = std::env::var("VICTORY_SHADER_FLAGS") {
+            let value = value.trim();
+            let parsed = match value.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16),
+                None => value.parse(),
+            };
+            if let Ok(bits) = parsed {
+                self.flags |= bits;
+            }
+        }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -917,6 +962,38 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // `VICTORY_SINK_SAMPLE=<n>`: debugging only; the n-th implicit-level
+        // sample is moved to its first consumer as an explicit level-0 one.
+        // `merge`: the exact move to the branch's reconvergence point, for a
+        // sample whose result lives across a divergent region.
+        match std::env::var("VICTORY_SINK_SAMPLE").ok().as_deref() {
+            Some("merge") => {
+                self.m.sink_samples_to_merge();
+            }
+            Some(n) => {
+                if let Ok(n) = n.parse() {
+                    self.m.sink_sample(n);
+                }
+            }
+            None => {}
+        }
+        // `VICTORY_FENCE_DISCARD=<n>`: debugging only; a `discard(false)`
+        // every n instructions, a side effect the driver cannot move across.
+        if let Some(n) = std::env::var("VICTORY_FENCE_DISCARD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            self.m.insert_discards(n);
+        }
+        // `VICTORY_SPLIT_BLOCKS=<n>`: debugging only; splits blocks over n
+        // instructions with unconditional branches (same values, smaller
+        // scheduling units).
+        if let Some(n) = std::env::var("VICTORY_SPLIT_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            self.m.split_large_blocks(n);
+        }
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

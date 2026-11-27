@@ -434,6 +434,68 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// The processors the title keeps one of its threads on
+/// (`SetThreadGroupAffinity`), left to the host by default. The title
+/// asks the PC's processors (`GetLogicalProcessorInformation`, passed on)
+/// and keeps threads on them one by one, as on the console, whose cores
+/// are its own. Here they are shared with our own workers (some twenty
+/// threads translating lists, refreshing and landing copies) and with
+/// other programs: a thread kept on one processor waits there while that
+/// one is busy, though others stand idle (the process used half of its
+/// sixteen logical processors, and threads were woken and not run for
+/// 3.5 ms of every frame; RX 9060 XT and Ryzen 7 5700X3D, 2026-11-26).
+/// Left to the host, a thread runs where a processor is free. The call
+/// succeeds, and says what the thread's processors were.
+/// `VICTORY_TITLE_AFFINITY=1`: as the title asks. The first calls are logged.
+pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const c_void, previous: *mut c_void) -> i32 {
+    affinity::set(thread, affinity, previous)
+}
+
+#[cfg(windows)]
+mod affinity {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::{GetThreadGroupAffinity, GetThreadId, SetThreadGroupAffinity};
+
+    pub(super) fn set(thread: *mut c_void, affinity: *const c_void, previous: *mut c_void) -> i32 {
+        static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let kept = *KEPT.get_or_init(|| std::env::var_os("VICTORY_TITLE_AFFINITY").is_some_and(|v| v == "1"));
+        let (affinity, previous) = (affinity.cast::<GROUP_AFFINITY>(), previous.cast::<GROUP_AFFINITY>());
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if (calls <= 32 || calls.is_power_of_two()) && !affinity.is_null() {
+            // SAFETY: the title passes a group affinity; the handle is a thread's.
+            let (asked, id) = unsafe { (*affinity, GetThreadId(thread)) };
+            tracing::info!(
+                calls,
+                thread = id,
+                mask = format_args!("{:#x}", asked.Mask),
+                group = asked.Group,
+                kept,
+                "the title keeps a thread on processors (VICTORY_TITLE_AFFINITY=1 keeps it there; else the host places it)"
+            );
+        }
+        if kept {
+            // SAFETY: the title's own arguments, passed on.
+            return unsafe { SetThreadGroupAffinity(thread, affinity, previous) };
+        }
+        if previous.is_null() {
+            return 1;
+        }
+        // SAFETY: as above; the title's out pointer.
+        unsafe { GetThreadGroupAffinity(thread, previous) }
+    }
+}
+
+#[cfg(not(windows))]
+mod affinity {
+    pub(super) fn set(_: *mut std::ffi::c_void, _: *const std::ffi::c_void, _: *mut std::ffi::c_void) -> i32 {
+        1
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +504,8 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            // `SetThreadGroupAffinity`: the title imports it from here.
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +533,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }

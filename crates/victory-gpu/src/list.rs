@@ -249,22 +249,55 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// The host lists kept idle now (for the memory line).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn idle_lists() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
-    let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
-            idle.1 -= bytes;
+    match take_idle() {
+        // Put away closed and empty, holding no commands' allocator: its
+        // reset takes one.
+        Some(list) if list.shares_allocator() => {
+            list.reset();
+            Some(list)
         }
-        taken
-    };
-    match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(list) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
+}
+
+/// A host list closed and empty, for a title's list whose host side a
+/// submission takes (the title's next call on it is a reset).
+#[cfg(windows)]
+fn fresh_closed_list() -> Option<crate::host::HostList> {
+    match take_idle() {
+        Some(list) if list.shares_allocator() => Some(list),
+        Some(list) => {
+            list.close();
+            Some(list)
+        }
+        None => {
+            let list = crate::host::host().and_then(|h| h.new_list().ok())?;
+            list.close();
+            if list.shares_allocator() {
+                list.put_away();
+            }
+            Some(list)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn take_idle() -> Option<crate::host::HostList> {
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Idle(list, bytes) = idle.0.pop()?;
+    idle.1 -= bytes;
+    Some(list)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -280,12 +313,21 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) {
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            // It ran: what it recorded into a shared allocator is let go of
+            // as it ran, not as a dropped list's.
+            if host.shares_allocator() {
+                host.put_away();
+            }
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay (a shared allocator is let go of, and the
+        // list kept closed and empty: `HostList::put_away`).
+        host.put_away();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
@@ -404,12 +446,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // Closed: the title's next call on its list is a reset, which wants
+        // it closed.
+        let Some(fresh) = fresh_closed_list() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -476,12 +517,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // Closed: the title's next call on its list is a reset, which wants
+        // it closed.
+        let Some(fresh) = fresh_closed_list() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.

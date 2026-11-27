@@ -1223,6 +1223,17 @@ mod host {
                     .collect();
                 down.extend(held);
             }
+            // `VICTORY_AUTO_A=<seconds>` (from Neptune, zm0kie): for that long after the start,
+            // Enter (the stand-in pad's A) is down for a quarter of a second in every four,
+            // whether or not the window has focus: an unattended launch gets through the
+            // title's "press A" screens and its "continue" into the latest save.
+            static AUTO_A: LazyLock<u64> = LazyLock::new(|| {
+                std::env::var("VICTORY_AUTO_A").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+            });
+            let run = super::START.elapsed();
+            if run.as_secs() < *AUTO_A && run.as_millis() % 4000 < 250 && !down.contains(&0x0D) {
+                down.push(0x0D);
+            }
             down.into_iter()
                 .map(|vk| KeyState {
                     // SAFETY: plain query.

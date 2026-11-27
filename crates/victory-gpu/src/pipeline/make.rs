@@ -37,6 +37,8 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// On the list of pipelines the driver's compiler crashed on.
+    bad: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -66,6 +68,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            bad: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -83,6 +86,7 @@ impl Pending {
         if self.made.get().is_none() {
             let made = catch_unwind(AssertUnwindSafe(|| {
                 if is_bad_key(&self.key) {
+                    self.bad.store(true, Ordering::Relaxed);
                     SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
                     return None;
@@ -113,11 +117,32 @@ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 /// (`warm-bad.txt` beside the pipeline library, one key to a line, then
 /// anything; `#` begins a comment), loaded on first use. `VICTORY_WARM_BAD=0`
 /// leaves the file unread.
+///
+/// Unless `VICTORY_BAD_RETRY=0`, a key on that list is tried once anyway: the
+/// driver's compiler does not crash on the same pipelines in every run (an
+/// access in the first pages of `amdxc64.dll`), and a run of 2026-11-27 had
+/// no compiler crash at all while 53 pipelines were skipped for keys listed by
+/// earlier runs. Each key is still left out after it crashes in this process
+/// (see [`lost`]); this only stops an earlier run's crash from costing the
+/// pipeline forever.
 static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 
-fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
-    let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    let keys = keys.get_or_insert_with(|| {
+/// Whether the list is a hint tried once per process (`VICTORY_BAD_RETRY=0`:
+/// taken as final).
+fn retry_bad() -> bool {
+    std::env::var_os("VICTORY_BAD_RETRY").is_none_or(|v| v != "0")
+}
+
+/// What [`BAD_KEYS`] starts as: empty when a retry is wanted, else the list.
+fn starting_gate(listed: std::collections::HashSet<String>, retry: bool) -> std::collections::HashSet<String> {
+    if retry { Default::default() } else { listed }
+}
+
+/// The keys the file lists, loaded once (for the gate, and to not append a key
+/// twice).
+fn listed() -> &'static std::collections::HashSet<String> {
+    static LISTED: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    LISTED.get_or_init(|| {
         if std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0") {
             return Default::default();
         }
@@ -130,7 +155,12 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
             .filter_map(|l| l.split_whitespace().next())
             .map(str::to_owned)
             .collect()
-    });
+    })
+}
+
+fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = keys.get_or_insert_with(|| starting_gate(listed().clone(), retry_bad()));
     f(keys)
 }
 
@@ -299,8 +329,10 @@ fn lost(slot: usize) {
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced"
     );
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
-    if !known && let Some(dir) = super::library::folder() {
+    // Left out for the rest of this process; written to the file only when an
+    // earlier run had not listed it already.
+    let first_this_run = bad_keys(|keys| keys.insert(p.key.clone()));
+    if first_this_run && !listed().contains(&p.key) && let Some(dir) = super::library::folder() {
         use std::io::Write;
         let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"));
         if let Ok(mut f) = file {
@@ -308,6 +340,7 @@ fn lost(slot: usize) {
         }
     }
     let _ = p.made.set(None);
+    p.bad.store(true, Ordering::Relaxed);
     if p.was_slow.swap(false, Ordering::Relaxed) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         queue.slow_now = queue.slow_now.saturating_sub(1);
@@ -326,14 +359,18 @@ fn lost(slot: usize) {
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
+/// Why a pipeline has no host pipeline (diagnostics): a compiler-crash key,
+/// its shaders that do not translate, else "refused" or "being made"; `None`
+/// if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
         Some(None) => {
+            if p.bad.load(Ordering::Relaxed) {
+                return Some(format!("warm-bad: {:?}", p.shaders));
+            }
             let failed: Vec<String> = p
                 .shaders
                 .iter()
@@ -744,6 +781,15 @@ mod tests {
         assert_eq!(worker_count(None, 64), 16);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
+    }
+
+    /// The list of an earlier run is a hint: with a retry wanted the gate
+    /// starts empty, so each key is tried once by this process.
+    #[test]
+    fn a_retry_starts_without_an_earlier_runs_list() {
+        let listed: std::collections::HashSet<String> = ["6e2345355928d3997dd277eca94575af".to_owned()].into();
+        assert!(starting_gate(listed.clone(), true).is_empty());
+        assert_eq!(starting_gate(listed, false).len(), 1);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

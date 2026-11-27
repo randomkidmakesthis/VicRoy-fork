@@ -1057,10 +1057,23 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        // The title's work goes to the card on this queue: at high priority, so that other
+        // processes' work (a game or a recorder in the background) does not keep the card from
+        // starting it. A timeline on an RX 9060 XT (2026-11-26, VIctory-7900XTX) had submissions
+        // sent and the card not started for 13.8 and 14.3 ms of a 75 ms frame, twice a frame; at
+        // high priority the slowest frame of a run fell from 356 to 112 ms.
+        // `VICTORY_QUEUE_PRIORITY=0`: normal, as before.
+        let priority = if std::env::var_os("VICTORY_QUEUE_PRIORITY").is_none_or(|v| v != "0") {
+            D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+        } else {
+            D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+        };
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: priority,
             ..Default::default()
         })?;
+        tracing::info!(high = priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, "the title's queue (VICTORY_QUEUE_PRIORITY)");
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -1314,9 +1327,31 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     drop(overflow);
 }
 
+/// The allocator a host list records into: its own (`VICTORY_SHARED_ALLOCATORS=0`),
+/// or one it shares with other lists ([`allocators`]), held from the list's
+/// reset until it lets go of what it recorded (none while it is put away).
+enum Alloc {
+    Own(ID3D12CommandAllocator),
+    Shared(Option<std::sync::Arc<allocators::Shared>>),
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        // As a dropped list's own allocator was released: not known to have
+        // run (an empty one runs nothing).
+        if let Alloc::Shared(slot) = self.allocator.get_mut().unwrap_or_else(|e| e.into_inner())
+            && let Some(shared) = slot.take()
+        {
+            let dropped = shared.kind == allocators::Kind::Commands;
+            allocators::let_go(shared, dropped);
+        }
+    }
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Where its commands are ([`Alloc`]).
+    allocator: Mutex<Alloc>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -3878,6 +3913,7 @@ fn late_line(frames: f64) {
     }
 }
 
+pub(crate) mod allocators;
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
@@ -4256,15 +4292,29 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let (allocator, list) = if allocators::on() {
+                let shared = allocators::take(&self.device, allocators::Kind::Commands)?;
+                let made: windows::core::Result<ID3D12GraphicsCommandList> =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &shared.allocator, None);
+                match made {
+                    Ok(list) => (Alloc::Shared(Some(shared)), list),
+                    Err(e) => {
+                        allocators::let_go(shared, false);
+                        return Err(e);
+                    }
+                }
+            } else {
+                let allocator: ID3D12CommandAllocator = self
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                (Alloc::Own(allocator), list)
+            };
             let prelude = OnceLock::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
@@ -4293,7 +4343,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new(allocator),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -6553,6 +6603,10 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        // Another list may record into its allocator now.
+        if let Alloc::Shared(Some(shared)) = &*self.allocator.lock().unwrap_or_else(|e| e.into_inner()) {
+            allocators::closed(shared);
+        }
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -6580,13 +6634,99 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
-        self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self.clear();
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the list is not executing.
+        let reset = unsafe {
+            match &mut *allocator {
+                Alloc::Own(own) => own.Reset().and_then(|()| self.list.Reset(&*own, None)),
+                Alloc::Shared(slot) => {
+                    if let Some(old) = slot.take() {
+                        allocators::let_go(old, false);
+                    }
+                    self.device().and_then(|device| allocators::take(&device, allocators::Kind::Commands)).and_then(
+                        |shared| {
+                            let reset = self.list.Reset(&shared.allocator, None);
+                            *slot = Some(shared);
+                            reset
+                        },
+                    )
+                }
+            }
+        };
+        drop(allocator);
+        if let Err(e) = reset {
+            fail(format_args!("a host command list did not reset ({e})"));
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// The device the list is on.
+    fn device(&self) -> windows::core::Result<ID3D12Device> {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain query of our list.
+        unsafe { self.list.GetDevice(&mut device)? };
+        device.ok_or_else(windows::core::Error::empty)
+    }
+
+    /// Whether its allocator is shared with other lists ([`allocators`]).
+    pub(crate) fn shares_allocator(&self) -> bool {
+        matches!(&*self.allocator.lock().unwrap_or_else(|e| e.into_inner()), Alloc::Shared(_))
+    }
+
+    /// Puts a closed list away, after its last submission finished, as
+    /// [`HostList::reset`] does, but closed: it lets go of its commands and is
+    /// recorded empty on an allocator of empty lists ([`allocators`]), so that
+    /// it runs nothing if it runs. Its next reset opens it. With an allocator
+    /// of its own, it is reset (open), as before.
+    pub(crate) fn put_away(&self) {
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let Alloc::Shared(slot) = &mut *allocator else {
+            drop(allocator);
+            self.reset();
+            return;
+        };
+        let _resetting = crate::timeline::span("resetting a host list");
+        self.clear();
+        if let Some(old) = slot.take() {
+            allocators::let_go(old, false);
+        }
+        // SAFETY: the list is closed and not executing; the allocator is ours
+        // alone until `closed`.
+        let emptied = unsafe {
+            self.device().and_then(|device| allocators::take(&device, allocators::Kind::Empty)).and_then(
+                |shared| {
+                    let done = self.list.Reset(&shared.allocator, None).and_then(|()| self.list.Close());
+                    allocators::closed(&shared);
+                    *slot = Some(shared);
+                    done
+                },
+            )
+        };
+        drop(allocator);
+        if let Err(e) = emptied {
+            fail(format_args!("a host command list could not be put away empty ({e})"));
+        }
+    }
+
+    /// What a reset lets go of, but the list's commands.
+    fn clear(&self) {
+        self.changed_something();
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        {
+            let mut deferred = self.deferred();
+            // Their buffers are used again: the list has run, and they landed
+            // (`crate::texback`'s pool of read-back buffers).
+            let backs = std::mem::take(&mut deferred.texture_backs);
+            *deferred = Deferred::default();
+            drop(deferred);
+            crate::texback::give_back(backs);
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6612,17 +6752,6 @@ impl HostList {
                 give_batch_buffers(buffers);
             }
         }
-        // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
-        if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -9355,6 +9484,8 @@ impl Meter {
                 COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
             });
             let dropped = crate::draw::take_dropped() as f64 / frames;
+            #[cfg(feature = "diagnostics")]
+            let census = crate::pipeline::take_census();
             let indirect = crate::list::take_indirect() as f64 / frames;
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -9407,6 +9538,10 @@ impl Meter {
                 title_windows_vram_mb = crate::shadow::mapped_window_bytes() as f64 / mib,
                 "performance window"
             );
+            #[cfg(feature = "diagnostics")]
+            if let Some(counts) = census {
+                tracing::info!("{}", crate::pipeline::census_line(&counts, frames));
+            }
             if spikes_over_50_ms > 0 {
                 tracing::warn!(
                     target: "victory_perf",
@@ -9630,7 +9765,7 @@ impl Meter {
                     crate::copystat::log(copy_stats_frames);
                     for (why, n) in drops.iter().take(40) {
                         tracing::info!(
-                            "dropped {:.1}/frame without a host pipeline: {why}",
+                            "dropped {:.1}/frame: {why}",
                             *n as f64 / frames
                         );
                     }

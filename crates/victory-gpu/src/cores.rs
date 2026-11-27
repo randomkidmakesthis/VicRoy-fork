@@ -5,6 +5,25 @@
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster) and its core (which two of them may share).
 fn cpu_sets() -> Vec<(u32, u8, u8)> {
+    sets().iter().map(|s| (s.id, s.class, s.core)).collect()
+}
+
+/// A logical processor of group 0, as the system's processor sets tell it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Set {
+    id: u32,
+    /// The physical core it is one of (two of each with simultaneous
+    /// multithreading).
+    core: u8,
+    /// The last-level cache it shares: one per CCD on a Ryzen (a Ryzen 9
+    /// 5900X has two, a Ryzen 7 5700X3D one).
+    cache: u8,
+    /// Efficiency class (higher is faster; all alike on a Ryzen).
+    class: u8,
+}
+
+/// The processor sets of group 0.
+fn sets() -> Vec<Set> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,7 +43,7 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
+            sets.push(Set { id: set.Id, core: set.CoreIndex, cache: set.LastLevelCacheIndex, class: set.EfficiencyClass });
         }
         at += info.Size as usize;
     }
@@ -108,6 +127,76 @@ fn cache_cores() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "0"))
+}
+
+/// The processor's shape: logical processors, physical cores and
+/// last-level caches (CCDs), from its processor sets (group 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shape {
+    pub(crate) logical: usize,
+    pub(crate) cores: usize,
+    pub(crate) caches: usize,
+}
+
+fn shape_of(sets: &[Set]) -> Shape {
+    let distinct = |key: fn(&Set) -> u8| {
+        let mut keys: Vec<u8> = sets.iter().map(key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys.len()
+    };
+    Shape { logical: sets.len(), cores: distinct(|s| s.core), caches: distinct(|s| s.cache) }
+}
+
+/// This processor's [`Shape`] (when the sets cannot be read: the logical
+/// processors as cores, one cache).
+pub(crate) fn shape() -> Shape {
+    static SHAPE: std::sync::OnceLock<Shape> = std::sync::OnceLock::new();
+    *SHAPE.get_or_init(|| {
+        let sets = sets();
+        let shape = if sets.is_empty() {
+            let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+            Shape { logical: n, cores: n, caches: 1 }
+        } else {
+            shape_of(&sets)
+        };
+        tracing::info!(
+            logical = shape.logical,
+            cores = shape.cores,
+            caches = shape.caches,
+            "the processor: our pools of threads are sized from its cores (VICTORY_*_THREADS name a size)"
+        );
+        shape
+    })
+}
+
+/// Threads of a pool of ours that works while the title runs (translating
+/// lists, refreshing copies, landing what the card wrote, making views):
+/// three in four of the processor's physical cores, within `low..=high`.
+/// Measured on a Ryzen 7 5700X3D (eight cores, sixteen threads; 2026-11-26):
+/// six translating lists did better than eight, six refreshing and six
+/// landing better than four; the title's own threads want the rest. A
+/// Ryzen 5 5600X (six cores) gets four, a Ryzen 9 5900X (twelve) nine,
+/// where every pool had the same size whatever the processor (eight
+/// translating, six making views) or a quarter of its logical processors.
+pub(crate) fn pool(low: usize, high: usize) -> usize {
+    pool_of(shape(), low, high)
+}
+
+fn pool_of(shape: Shape, low: usize, high: usize) -> usize {
+    (shape.cores * 3 / 4).clamp(low, high)
+}
+
+/// Microseconds a waiting thread of ours stays awake for more work before
+/// it sleeps, unless a switch names them: 200 with eight cores or more
+/// (the run of 2026-11-26 that did best had it), none with fewer, where a
+/// thread awake takes a core the title's threads need.
+pub(crate) fn spin_default() -> u64 {
+    spin_of(shape())
+}
+
+fn spin_of(shape: Shape) -> u64 {
+    if shape.cores >= 8 { 200 } else { 0 }
 }
 
 /// The sets of the fastest class, if there are slower ones too.
@@ -246,10 +335,34 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// Whether our own worker threads run above normal priority
+/// (`VICTORY_OUR_PRIORITY=1`; off unless given). On a processor whose cores
+/// are all alike nothing above keeps them anywhere, and the title's threads,
+/// at the priorities it sets, took the processors from them: the threads that
+/// translate lists were woken and not run for 3.5 ms of every frame's
+/// critical path (timeline, RX 9060 XT and Ryzen 7 5700X3D, 2026-11-26), with
+/// the process using half of its sixteen logical processors. The thread that
+/// prepares submissions sets its own already (`queue::behind`).
+fn raise(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_OUR_PRIORITY").is_some_and(|v| v == "1")) {
+        return;
+    }
+    // SAFETY: this thread's own priority.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0 {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread's priority was not raised");
+    } else {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| tracing::info!("our worker threads run above normal priority (VICTORY_OUR_PRIORITY=1)"));
+    }
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
     };
+    raise(what);
     if stage() < from {
         return;
     }
@@ -278,6 +391,28 @@ fn ask(what: &str, from: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pools and waiting by the processor's shape: the Ryzens of the 5000
+    /// series this is tuned for, and smaller and larger ones.
+    #[test]
+    fn pools_follow_the_cores() {
+        let shape = |logical, cores, caches| Shape { logical, cores, caches };
+        // Ryzen 5 5600X, Ryzen 7 5700X3D, Ryzen 9 5900X and 5950X.
+        assert_eq!(pool_of(shape(12, 6, 1), 2, 12), 4);
+        assert_eq!(pool_of(shape(16, 8, 1), 2, 12), 6);
+        assert_eq!(pool_of(shape(24, 12, 2), 2, 12), 9);
+        assert_eq!(pool_of(shape(32, 16, 2), 2, 8), 8);
+        // Four cores: the pool's least.
+        assert_eq!(pool_of(shape(8, 4, 1), 2, 12), 3);
+        assert_eq!(pool_of(shape(4, 2, 1), 2, 12), 2);
+        assert_eq!(spin_of(shape(12, 6, 1)), 0);
+        assert_eq!(spin_of(shape(16, 8, 1)), 200);
+        // Two threads a core, two caches.
+        let sets: Vec<Set> = (0..24).map(|i| Set { id: 256 + i, core: (i / 2) as u8, cache: (i / 12) as u8, class: 0 }).collect();
+        assert_eq!(shape_of(&sets), shape(24, 12, 2));
+        let this = super::shape();
+        assert!(this.cores >= 1 && this.cores <= this.logical && this.caches >= 1);
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

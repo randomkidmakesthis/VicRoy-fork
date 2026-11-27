@@ -1,2 +1,13 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# Code for the processors Xbox Series titles need anyway (Zen 2 and later,
+# Intel Haswell and later): x86-64-v3, AVX2 with FMA, BMI1/2, LZCNT and
+# MOVBE, where Rust's default is the 2003 baseline (SSE2). Every Ryzen has
+# them. The compiler then widens the copying, comparing, hashing and
+# detiling loops to 32 bytes and counts bits with one instruction; the few
+# loops written for AVX2 by hand (shadow.rs, torn.rs, safecopy.rs) asked at
+# run time. A processor without AVX2, which cannot run a title, now stops
+# at its first such instruction instead of at `run`'s check.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

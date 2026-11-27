@@ -3152,6 +3152,32 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Clears words 1 and 13 of a resource description (as words): the filler
+/// of its layout, after the dimension and at the end, where the title
+/// leaves what its stack held. No field is read from them. Kept with
+/// `VICTORY_PLACED_FILLER=1`, as before.
+///
+/// The views of placed memory clear them as they are made: the title's
+/// filler made every placed view a shape of its own (`crate::descriptor`),
+/// the 4,194,304 shapes were full half an hour into the world, and from
+/// then on each view was a table entry kept for the run: 48 million
+/// entries and 19 GB after nine and a half hours, the game paged out and
+/// its frames from 125 to 245 ms (Series X, 2026-11-26).
+pub(crate) fn without_filler(desc: &mut [u32; 14]) {
+    if !filler_kept() {
+        desc[1] = 0;
+        desc[13] = 0;
+    }
+}
+
+/// Whether the filler of descriptions is kept as the title left it
+/// (`VICTORY_PLACED_FILLER=1`): [`without_filler`], and the views' own
+/// (`crate::descriptor`).
+pub(crate) fn filler_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1"))
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -3161,14 +3187,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // its stack held, and two views of one texture that differed only in
     // them each got a resource and a host copy of their own, on a card
     // that fills at world entry. They are not part of what a texture is.
-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before. (The views of
+    // placed memory clear them as they are made: `without_filler`.)
     let raw = *desc;
     let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
-        key[1] = 0;
-        key[13] = 0;
-    }
+    without_filler(&mut key);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for

@@ -26,6 +26,38 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+/// Whether a key an earlier run's compiler crashed on is tried again
+/// (`VICTORY_BAD_RETRY=0`: left out, as before). The compiler does not crash
+/// on the same pipelines every run: of the keys of the first warm, 8 of 8
+/// tried on 2026-11-27 made their pipeline.
+fn retrying_bad() -> bool {
+    std::env::var_os("VICTORY_BAD_RETRY").is_none_or(|v| v != "0")
+}
+
+/// The pipelines to make, in the order to take them: those not made before,
+/// then the bad list's when it is retried (a process may go with one of them).
+fn to_make(
+    keys: &[String],
+    done: &HashSet<&str>,
+    bad: &HashSet<&str>,
+    early: &HashSet<&str>,
+    again: bool,
+    used: bool,
+    retry_bad: bool,
+) -> Vec<usize> {
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            (again || !done.contains(key) || (retry_bad && bad.contains(key))) && (!used || early.contains(key))
+        })
+        .collect();
+    all.sort_by_key(|&n| {
+        let key = keys[n].as_str();
+        (!early.contains(key), retry_bad && bad.contains(key), key)
+    });
+    all
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -50,25 +82,21 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
-        })
-        .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    let bad_retry = retrying_bad();
+    let mut all = to_make(&keys, &done, &bad, &early, again, used, bad_retry);
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({fingerprint}), {} bad{}; {} to make, {jobs} processes",
         keys.len(),
         done.len(),
         bad.len(),
+        if bad_retry { " (tried again)" } else { "" },
         all.len()
     );
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let succeeded = Mutex::new(HashSet::<String>::new());
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -78,6 +106,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         jobs,
         start_worker,
         |n, ms, there| {
+            lock(&succeeded).insert(keys[n].clone());
             if ms >= SLOW_MS {
                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
             }
@@ -110,6 +139,18 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    // A key an earlier run's compiler crashed on and that was made now is no
+    // longer bad: the file stays a hint, not a life sentence.
+    drop(bad_out);
+    let made_now = succeeded.into_inner().unwrap_or_else(|e| e.into_inner());
+    if bad_retry && !made_now.is_empty() {
+        let listed = std::fs::read_to_string(&bad_file).unwrap_or_default();
+        let keep: Vec<&str> = listed
+            .lines()
+            .filter(|line| !made_now.contains(line.split_whitespace().next().unwrap_or_default()))
+            .collect();
+        std::fs::write(&bad_file, keep.join("\n") + "\n")?;
+    }
     Ok(())
 }
 
@@ -251,6 +292,19 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
+
+    /// A key an earlier run crashed on is made again (last), and one made
+    /// before is left out; with the retry off the bad list is not tried.
+    #[test]
+    fn bad_keys_are_tried_again_last() {
+        let keys: Vec<String> = ["aa", "bb", "cc"].iter().map(|s| s.to_string()).collect();
+        let done: HashSet<&str> = ["aa", "cc"].into();
+        let bad: HashSet<&str> = ["aa"].into();
+        let early: HashSet<&str> = HashSet::new();
+        assert_eq!(to_make(&keys, &done, &bad, &early, false, false, true), [1, 0]);
+        assert_eq!(to_make(&keys, &done, &bad, &early, false, false, false), [1]);
+        assert!(to_make(&keys, &done, &bad, &early, false, true, true).is_empty());
+    }
 
     fn fake_child(script: &str, stdout: Stdio) -> Result<Child> {
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");

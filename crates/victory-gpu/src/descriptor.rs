@@ -1214,7 +1214,50 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        #[cfg(feature = "diagnostics")]
+        if self.shapes.len().is_power_of_two() && self.shapes.len() >= 1 << 10 {
+            self.log_shape_words();
+        }
         Some(at)
+    }
+
+    /// For the log, as the shapes of placed views pass each power of two
+    /// from 1024: the words that differ among the latest 65,536 shapes, with
+    /// how many values each has there. The shapes are meant to be as many as
+    /// the title has kinds of textures and buffers; a word with nearly as
+    /// many values as there are shapes is filler the title leaves (as words
+    /// 1 and 13 of the resource description were) or something it varies
+    /// with every view.
+    #[cfg(feature = "diagnostics")]
+    fn log_shape_words(&self) {
+        let last = &self.shapes[self.shapes.len().saturating_sub(1 << 16)..];
+        let distinct = |get: &dyn Fn(&Shape) -> u32| {
+            last.iter().map(get).collect::<std::collections::HashSet<u32>>().len()
+        };
+        let mut words = Vec::new();
+        let n = distinct(&|s| u32::from(s.0));
+        if n > 1 {
+            words.push(format!("unordered {n}"));
+        }
+        for k in 0..14 {
+            let n = distinct(&|s| s.1[k]);
+            if n > 1 {
+                words.push(format!("resource {k}: {n}"));
+            }
+        }
+        for k in 0..14 {
+            let n = distinct(&|s| s.2[k]);
+            if n > 1 {
+                // The view's words but 10 and 11 (the address).
+                words.push(format!("view {}: {n}", if k < 10 { k } else { k + 2 }));
+            }
+        }
+        tracing::info!(
+            "shapes of placed views: {}; the words that differ among the last {}, with their values: {}",
+            self.shapes.len(),
+            last.len(),
+            words.join(", ")
+        );
     }
 
     /// The view of placed memory [`placed_words`] named.
@@ -1576,9 +1619,57 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        // Without the filler of the descriptions' layouts: else every view
+        // is a shape of its own (`crate::resource::without_filler`).
+        crate::resource::without_filler(&mut resource);
+        without_view_filler(false, &mut desc);
         record(handle, View::Placed(false, resource, desc));
     }
+}
+
+/// Clears the words of a placed view's description (the host's shader
+/// resource or unordered access view description, words 0 to 9) that its
+/// kind of view does not read: for a shader resource view word 3, the
+/// padding before the union (whose buffer member starts with 64 bits), and
+/// for both kinds the union's words past the member of the view's
+/// dimension. The title leaves there what its stack held, as in the
+/// resource description's filler, and each value made another shape of the
+/// same view ([`Views`]): with the resource's filler cleared, the shapes
+/// still grew by some 470 a second in the world, words 3 and 9 of the view
+/// among those with the most values (Series X, 2026-11-26). Dimensions the
+/// host's layout has no member for keep every word.
+/// `VICTORY_PLACED_FILLER=1` keeps them all, as before.
+fn without_view_filler(unordered: bool, desc: &mut [u32; 16]) {
+    if crate::resource::filler_kept() {
+        return;
+    }
+    // Where the union starts, and how many of its words each dimension's
+    // member takes (by the host's view description layouts).
+    let (start, used) = if unordered {
+        let used = match desc[1] {
+            1 => 7, // buffer: first element (64 bits), elements, stride, counter offset (64), flags
+            2 | 6 => 1,
+            3 | 8 => 3,
+            4 | 7 => 2,
+            5 => 4,
+            _ => return,
+        };
+        (2, used)
+    } else {
+        let used = match desc[1] {
+            1 | 3 | 10 => 5, // buffer: first element (64 bits), elements, stride, flags
+            2 | 8 | 9 => 3,
+            4 => 4,
+            5 => 6,
+            6 => 1,
+            7 | 11 => 2,
+            _ => return,
+        };
+        desc[3] = 0;
+        (4, used)
+    };
+    desc[start + used..10].fill(0);
 }
 
 pub(crate) extern "system" fn create_placed_uav(
@@ -1587,7 +1678,9 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        crate::resource::without_filler(&mut resource);
+        without_view_filler(true, &mut desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1973,6 +2066,51 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+    /// Words a view's kind does not read (a shader resource view's padding
+    /// before the union, the union past its dimension's member) hold what
+    /// the title's stack held: views that differ only there are one shape,
+    /// and the words a view reads are kept.
+    #[test]
+    fn views_differing_in_unread_words_are_one_shape() {
+        if !inline() || crate::resource::filler_kept() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        // A texture of a size no other test uses.
+        let resource: [u32; 14] = [3, 0, 0, 0, 0x6e5, 0, 0x2b1, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        // Its shader view: format, dimension 4 (2D), mapping, then the most
+        // detailed level, levels, plane and clamp (words 4 to 7).
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[5]) = (28, 4, 0x1688, 1);
+        (desc[10], desc[11]) = (0x4940_0000, 0xd);
+        for n in 0..100u32 {
+            (desc[3], desc[8], desc[9]) = (n, !n, n.wrapping_mul(0x9e37_79b9));
+            create_placed_srv(null, &resource, &desc, at);
+            let mut read = desc;
+            (read[3], read[8], read[9]) = (0, 0, 0);
+            assert_eq!(view(at), Some(View::Placed(false, resource, read)));
+        }
+        assert_eq!(shapes(), 1, "one shape whatever the unread words hold");
+        // A buffer's unordered view reads its first element, elements,
+        // stride, counter offset and flags (words 2 to 8), not word 9.
+        let buffer: [u32; 14] = [1, 0, 0, 0, 0x1234_5, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        (desc[1], desc[2], desc[3], desc[4], desc[5]) = (1, 64, 0, 16, 4);
+        (desc[6], desc[7], desc[8], desc[9]) = (0x100, 0, 1, 0xdead);
+        (desc[10], desc[11]) = (0x4950_0000, 0xd);
+        create_placed_uav(null, &buffer, &desc, at);
+        let mut read = desc;
+        read[9] = 0;
+        assert_eq!(view(at), Some(View::Placed(true, buffer, read)));
+        // A dimension the layouts have no member for keeps every word.
+        desc[1] = 99;
+        create_placed_uav(null, &buffer, &desc, at);
+        assert_eq!(view(at), Some(View::Placed(true, buffer, desc)));
+    }
+
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
@@ -1984,8 +2122,13 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // A resource description and a view no other test uses; words 1
+        // and 13 of the description are filler, which the title fills with
+        // what its stack held (here: other words for every view), and which
+        // the views leave out.
+        let mut raw: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let mut resource = raw;
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
@@ -2000,11 +2143,12 @@ mod tests {
             assert_eq!(view(at), Some(View::Constant(address, 512)));
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
-            create_placed_srv(null, &resource, &desc, at);
+            (raw[1], raw[13]) = (n as u32, !(n as u32));
+            create_placed_srv(null, &raw, &desc, at);
             assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
         }
         assert_eq!(entries(), 0, "no table entries");
-        assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
+        assert_eq!(shapes(), 1, "one shape for 20,000 placed views, whatever their filler");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
         assert_eq!(view(at), Some(View::Placed(true, resource, desc)));

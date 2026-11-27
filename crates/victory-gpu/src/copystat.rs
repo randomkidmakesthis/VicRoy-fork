@@ -984,12 +984,16 @@ fn log_memory() {
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
     let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();
+    let shared = crate::host::allocators::stats();
     tracing::info!(
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
          views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
          made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
-         lists were made; twins of depth textures: {:.0} MB; host copies of \
+         lists were made; host lists idle: {} of \
+         recordings, {} for submissions; shared allocators: {} made, {} reset to be used again, \
+         {} released for dropped lists, {} lists recorded behind another, {} kept open, {} of \
+         them for empty lists; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
          let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
@@ -1001,6 +1005,14 @@ fn log_memory() {
         lists[0],
         lists[1],
         lists[2] as i64 as f64 / (1 << 20) as f64,
+        crate::list::thin::backs_idle(),
+        crate::list::idle_lists(),
+        shared[0],
+        shared[1],
+        shared[2],
+        shared[3],
+        shared[4] + shared[5],
+        shared[5],
         mb(census[7]),
         mb(census[8]),
         mb(census[9]),

@@ -172,6 +172,17 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Op census (`VICTORY_OP_CENSUS=1`): how many calls each op made, and how long every 64th of
+/// them took. One clock read per 64 calls: the census measures, it does not dominate.
+static OP_CALLS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+static OP_NS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+static OP_SAMPLED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+fn census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OP_CENSUS").is_some_and(|v| v == "1"))
+}
+
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -292,6 +303,12 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
+/// The lists of ours nobody uses now (for the memory line).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn backs_idle() -> usize {
+    held(&BACKS).len()
+}
+
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
@@ -305,7 +322,13 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    // By the processor's cores (`crate::cores::pool`): 6 of 8 cores, where 8
+    // threads whatever the processor were the default.
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| crate::cores::pool(2, 12))
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -362,6 +385,33 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    if census() {
+        // Estimated total per frame: calls a frame times the mean of the sampled calls.
+        let mut rows: Vec<(f64, usize, u64, u64, u64)> = (0..256)
+            .filter_map(|op| {
+                let n = OP_CALLS[op].swap(0, Relaxed);
+                let sampled = OP_SAMPLED[op].swap(0, Relaxed);
+                let ns = OP_NS[op].swap(0, Relaxed);
+                (n > 0).then_some((0.0, op, n, sampled, ns))
+            })
+            .collect();
+        for row in &mut rows {
+            row.0 = row.4 as f64 / row.3.max(1) as f64 * row.2 as f64;
+        }
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let text: Vec<String> = rows
+            .iter()
+            .take(12)
+            .map(|&(score, op, n, _, _)| {
+                let us = score / n.max(1) as f64 / 1000.0;
+                format!("{op}: {:.0}/f, {us:.2} us, {:.2} ms/f", n as f64 / frames, score / frames / 1e6)
+            })
+            .collect();
+        tracing::info!(
+            "op census per frame (VICTORY_OP_CENSUS=1; time sampled 1 in 64): {}",
+            text.join("; ")
+        );
+    }
 }
 
 #[inline]
@@ -713,11 +763,24 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let count = census();
+    // The op whose time is being taken (it ends when the next one begins).
+    let mut taken: Option<(usize, std::time::Instant)> = None;
     while i < stream.len() {
+        if let Some((op, began)) = taken.take() {
+            OP_NS[op].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        }
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
+        if count && (op as usize) < 256 {
+            OP_CALLS[op as usize].fetch_add(1, Relaxed);
+            if calls % 64 == 0 {
+                OP_SAMPLED[op as usize].fetch_add(1, Relaxed);
+                taken = Some((op as usize, std::time::Instant::now()));
+            }
+        }
         if calls % 64 == 0 {
             skip = left();
         }
@@ -811,6 +874,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+    }
+    if let Some((op, began)) = taken {
+        OP_NS[op].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     }
     (calls, closed)
 }

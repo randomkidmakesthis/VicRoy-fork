@@ -269,6 +269,15 @@ pub fn run(
         || host_caps.is_some_and(|(_, rdna)| rdna),
         |v| v == "1",
     ));
+    // `VICTORY_RAW_VIEW_AT=<slot>`: translate as a run whose host keeps the
+    // raw twins of buffer views at this slot of its view heap (the game's
+    // runs do; `victory-gpu`'s descriptor host picks 1 << 21 on this card).
+    if let Some(at) = std::env::var("VICTORY_RAW_VIEW_AT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        victory_shader::emit::set_raw_views(at);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -716,6 +725,13 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    // `VICTORY_DXIL_OVERRIDE=<file>`: debugging only; the pipeline (and the
+    // validator) are given this DXIL instead of the emitted one.
+    if let Some(path) = std::env::var_os("VICTORY_DXIL_OVERRIDE")
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        shader.dxil = bytes;
+    }
     if let Some(keep) = &checks.keep {
         lock(keep).push((label(), shader.clone()));
     }
